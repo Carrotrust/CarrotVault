@@ -153,6 +153,7 @@ contract BorrowManager {
 
         // fee on interest only
         uint256 fee = (interestPaid * PROTOCOL_FEE_BPS) / 10_000;
+        uint256 interestToVault = interestPaid - fee;
 
         // Transfers
 
@@ -161,8 +162,13 @@ contract BorrowManager {
 
         // send PRINCIPAL ONLY to vault
         if (principalPaid > 0) {
-            asset.approve(address(vault), principalPaid);
+            asset.safeIncreaseAllowance(address(vault), principalPaid);
             vault.repay(principalPaid);
+        }
+
+        // send interest (less fee) to vault so LPs earn
+        if (interestToVault > 0) {
+            asset.safeTransfer(address(vault), interestToVault);
         }
 
         // pay fee
@@ -171,11 +177,9 @@ contract BorrowManager {
             asset.safeTransfer(treasury, fee);
         }
 
-        // Burn scaled principal
-
-        uint256 scaledPrincipalPaid = (principalPaid * position.borrowIndex) / globalBorrowIndex;
-
-        position.principal -= scaledPrincipalPaid;
+        // Update debt snapshot to preserve any unpaid interest
+        uint256 newDebt = debt - amount;
+        position.principal = newDebt;
         position.borrowIndex = globalBorrowIndex;
 
         emit Repaid(msg.sender, amount, fee);
@@ -222,22 +226,34 @@ contract BorrowManager {
             collateralSeized = position.collateralAmount;
         }
 
-        // SCALE the repayment for principal reduction (like in repay())
-        uint256 scaledRepayAmount = (repayAmount * position.borrowIndex) / globalBorrowIndex;
+        // Split repayment into interest and principal, fee on interest only
+        uint256 interestOwed = debt - position.principal;
+        uint256 interestPaid = repayAmount > interestOwed ? interestOwed : repayAmount;
+        uint256 principalPaid = repayAmount - interestPaid;
+        uint256 fee = (interestPaid * PROTOCOL_FEE_BPS) / 10_000;
+        uint256 interestToVault = interestPaid - fee;
 
         // Update position FIRST (CEI pattern)
-        if (scaledRepayAmount > position.principal) {
-            position.principal = 0;
-        } else {
-            position.principal -= scaledRepayAmount;
-        }
+        uint256 newDebt = debt - repayAmount;
+        position.principal = newDebt;
         position.borrowIndex = globalBorrowIndex;
         position.collateralAmount -= collateralSeized;
 
         // Then make external calls
         asset.safeTransferFrom(msg.sender, address(this), repayAmount);
-        asset.approve(address(vault), repayAmount);
-        vault.repay(repayAmount);
+        if (principalPaid > 0) {
+            asset.safeIncreaseAllowance(address(vault), principalPaid);
+            vault.repay(principalPaid);
+        }
+
+        if (interestToVault > 0) {
+            asset.safeTransfer(address(vault), interestToVault);
+        }
+
+        if (fee > 0) {
+            if (treasury == address(0)) revert ZeroAddress();
+            asset.safeTransfer(treasury, fee);
+        }
 
         // FIX: Transfer COLLATERAL token, not asset!
         collateral.safeTransfer(msg.sender, collateralSeized);

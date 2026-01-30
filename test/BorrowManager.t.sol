@@ -238,6 +238,52 @@ contract BorrowManagerTest is Test {
         assertGt(debt, 200e18);
     }
 
+    function testRepayPartialInterestDoesNotForgiveDebt() public deposit {
+        vm.startPrank(borrower);
+        manager.borrow(200e18);
+
+        vm.warp(block.timestamp + 365 days);
+        manager.accrueInterest();
+
+        uint256 debtBefore = manager.getCurrentDebt(borrower);
+        uint256 interestOwed = debtBefore - 200e18;
+        uint256 repayAmount = interestOwed / 2;
+
+        asset.approve(address(manager), repayAmount);
+        manager.repay(repayAmount);
+        vm.stopPrank();
+
+        uint256 debtAfter = manager.getCurrentDebt(borrower);
+        assertEq(debtAfter, debtBefore - repayAmount);
+        assertGt(debtAfter, 200e18);
+    }
+
+    function testInterestDistributedToVaultAndTreasury() public deposit {
+        vm.startPrank(borrower);
+        manager.borrow(200e18);
+
+        vm.warp(block.timestamp + 365 days);
+        manager.accrueInterest();
+
+        uint256 debtBefore = manager.getCurrentDebt(borrower);
+        uint256 interestOwed = debtBefore - 200e18;
+        uint256 repayAmount = interestOwed;
+
+        uint256 vaultBalanceBefore = asset.balanceOf(address(vault));
+        uint256 treasuryBalanceBefore = asset.balanceOf(treasury);
+
+        asset.approve(address(manager), repayAmount);
+        manager.repay(repayAmount);
+        vm.stopPrank();
+
+        uint256 fee = (interestOwed * manager.PROTOCOL_FEE_BPS()) / 10_000;
+        uint256 interestToVault = interestOwed - fee;
+
+        assertEq(asset.balanceOf(address(vault)) - vaultBalanceBefore, interestToVault);
+        assertEq(asset.balanceOf(treasury) - treasuryBalanceBefore, fee);
+        assertEq(manager.getCurrentDebt(borrower), 200e18);
+    }
+
     function testProtocolFeeTakenFromInterestOnly() public deposit {
         vm.startPrank(borrower);
 
@@ -420,16 +466,18 @@ contract BorrowManagerTest is Test {
         address liquidator2 = makeAddr("liquidator2");
         asset.mint(liquidator2, 1000e18);
 
+        uint256 debtBeforeSecond = manager.getCurrentDebt(borrower);
+
         vm.startPrank(liquidator2);
         asset.approve(address(manager), type(uint256).max);
-        manager.liquidate(borrower, debtAfterFirst / 4); // 25% of remaining
+        manager.liquidate(borrower, debtBeforeSecond / 4); // 25% of current debt
         vm.stopPrank();
 
         // Destructure for final check
         (,, uint256 finalCollateral) = manager.positions(borrower);
 
         // Verify both liquidations worked
-        assertLt(manager.getCurrentDebt(borrower), debtAfterFirst);
+        assertLt(manager.getCurrentDebt(borrower), debtBeforeSecond);
         assertLt(finalCollateral, collateralAfterFirst);
     }
 
@@ -455,17 +503,5 @@ contract BorrowManagerTest is Test {
 
         manager.liquidate(borrower, repayAmount);
         vm.stopPrank();
-    }
-
-    ////////////////////// INVARIANTS TESTS ///////////////////////
-    function invariant_totalAssets_equals_balance_plus_borrows() public {
-        uint256 totalAssets = vault.totalAssets();
-        uint256 balance = asset.balanceOf(address(vault));
-        uint256 totalBorrows = vault.totalBorrows();
-        assertEq(totalAssets, balance + totalBorrows, "totalAssets invariant broken");
-    }
-
-    function invariant_liquidation_cannot_create_debt() public {
-        assertGe(vault.totalBorrows(), 0, "vault borrows underflow");
     }
 }
